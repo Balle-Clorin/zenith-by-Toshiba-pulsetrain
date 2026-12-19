@@ -6,6 +6,10 @@ pulse detection, FFT upsampling for sub-sample L/R peak timing, MAD outlier
 rejection, burst splitting, along-groove offset (um) vs radius, burst trend fits.
 
 Note: this is a zenith/HTA test, not an azimuth test.
+
+REV4: parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
+angle trend across the bursts and its value at the expected null radius, and an optional compensation of the
+once-per-revolution variation caused by an off-centre record (mean + 1/rev sinusoid fitted per burst).
 """
 
 import gc
@@ -24,7 +28,7 @@ from scipy.signal import find_peaks, resample
 # Script identity (shown in header of the result page)
 # ----------------------------------------------------------------
 SCRIPT_NAME = "tosh9001r_pulse_zenith_analyzer"  # display name (file on GitHub is app.py)
-SCRIPT_REV = "REV3"
+SCRIPT_REV = "REV4"
 
 # ----------------------------------------------------------------
 # Defaults (adjustable in sidebar)
@@ -38,6 +42,8 @@ DEF_MAD_MULT = 6.0
 DEF_RADIUS_START = 125.0
 DEF_RADIUS_END = 119.5
 DEF_RPM = 45.0
+DEF_CONTACT_UM = 20.0      # effective contact width w (um): sin(angle) = lead * v / w
+DEF_R_NULL = 120.9         # expected outer null radius (mm)
 DEF_DESCRIPTION = "JVC QL-Y5F SHURE V15-IV SASB VTA NO SHIM PH-8, TOSH-9001R pulse zenith/HTA test"
 
 BASE_FONT = 13
@@ -62,6 +68,17 @@ def detect_pulses(L, R, thr_frac, min_dist):
     return peaks
 
 
+def peak_index(y):
+    """Position of the maximum with parabolic refinement (removes the 1/upsample grid quantisation,
+    which does not average out when the pulses are locked to the sample clock)."""
+    i = int(np.argmax(y))
+    if 0 < i < len(y) - 1:
+        d = y[i - 1] - 2.0 * y[i] + y[i + 1]
+        if d < 0:
+            return i + 0.5 * (y[i - 1] - y[i + 1]) / d
+    return float(i)
+
+
 def measure_offsets(L, R, peaks, sr, half_win, up):
     dt_list, valid = [], []
     for p in peaks:
@@ -71,8 +88,8 @@ def measure_offsets(L, R, peaks, sr, half_win, up):
         segL, segR = L[lo:hi], R[lo:hi]
         upL = resample(segL, len(segL) * up)
         upR = resample(segR, len(segR) * up)
-        iL = np.argmax(np.abs(upL))
-        iR = np.argmax(np.abs(upR))
+        iL = peak_index(np.abs(upL))
+        iR = peak_index(np.abs(upR))
         dt_list.append((iR - iL) / up / sr * 1e6)
         valid.append(p)
     return np.array(valid), np.array(dt_list)
@@ -130,14 +147,76 @@ def compute_burst_trend(bursts, radius_mm, offset_um, sr):
                 dt_fit=dt_fit, offset_fit=of_fit)
 
 
+def burst_ids(peaks, gap):
+    ids = np.zeros(len(peaks), dtype=int)
+    if len(peaks) > 1:
+        ids[1:] = np.cumsum(np.diff(peaks) > gap)
+    return ids
+
+
+def angle_from_lead(lead_us, vel_mps, w_um):
+    """Tracking angle (deg), positive = R leads L.  sin(angle) = lead * v / w  (us * m/s = um)."""
+    return np.degrees(np.arcsin(np.clip(lead_us * vel_mps / w_um, -1.0, 1.0)))
+
+
+def rev_fit_mean(t, y, f_rev):
+    """Mean of y at the burst centre, free of a once-per-revolution variation.
+    Fits y = a + d (t - tc) + b cos(w t) + c sin(w t); a is the compensated mean.  Needs >= 1.5 revolutions,
+    otherwise the plain mean is returned (ok False)."""
+    plain = float(np.mean(y))
+    n = len(y)
+    if n < 12 or (t[-1] - t[0]) < 1.5 / f_rev:
+        return dict(comp=plain, plain=plain, amp=np.nan, ok=False)
+    w = 2 * np.pi * f_rev
+    tc = float(np.mean(t))
+    A = np.column_stack([np.ones(n), t - tc, np.cos(w * t), np.sin(w * t)])
+    coef, *_ = np.linalg.lstsq(A, y, rcond=None)
+    return dict(comp=float(coef[0]), plain=plain, amp=float(np.hypot(coef[2], coef[3])), ok=True)
+
+
+def eccentricity_fit(t_s, f_rev, r_mm):
+    """Apparent eccentricity from the pulse arrival times of one burst.
+    An off-centre record changes the groove speed under the stylus once per revolution, so the pulse arrival
+    times deviate from a straight line by A sin(w t + phi) with A = (e / r) / (2 pi f_rev).
+    Includes any once-per-revolution speed variation of the turntable."""
+    n = len(t_s)
+    if n < 12 or (t_s[-1] - t_s[0]) < 1.5 / f_rev:
+        return None
+    T = float(np.median(np.diff(t_s)))
+    idx = np.round((t_s - t_s[0]) / T)
+    w = 2 * np.pi * f_rev
+    A = np.column_stack([np.ones(n), idx, np.cos(w * t_s), np.sin(w * t_s)])
+    coef, *_ = np.linalg.lstsq(A, t_s, rcond=None)
+    amp = float(np.hypot(coef[2], coef[3]))
+    line = A[:, :2] @ coef[:2]
+    return dict(amp_s=amp, ecc_um=amp * w * r_mm * 1000.0, resid_ms=(t_s - line) * 1e3,
+                fit_ms=(A[:, 2:] @ coef[2:]) * 1e3, t=t_s)
+
+
+def angle_trend(rad_c, ang_c, r_null):
+    """Straight line through the burst angles; returns value at r_null, its 1-sigma, slope (deg/mm)."""
+    rad_c, ang_c = np.asarray(rad_c, float), np.asarray(ang_c, float)
+    ok = np.isfinite(rad_c) & np.isfinite(ang_c)
+    rad_c, ang_c = rad_c[ok], ang_c[ok]
+    if len(rad_c) < 2:
+        return dict(value=np.nan, se=np.nan, slope=np.nan, coef=None)
+    if len(rad_c) >= 4:
+        p, cov = np.polyfit(rad_c, ang_c, 1, cov=True)
+        var = r_null ** 2 * cov[0, 0] + 2 * r_null * cov[0, 1] + cov[1, 1]
+        se = float(np.sqrt(max(var, 0.0)))
+    else:
+        p, se = np.polyfit(rad_c, ang_c, 1), np.nan
+    return dict(value=float(np.polyval(p, r_null)), se=se, slope=float(p[0]), coef=p)
+
+
 # ----------------------------------------------------------------
 # Plot
 # ----------------------------------------------------------------
 def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
-                half_win, up, r0, r1, rpm, title_lines):
+                half_win, up, r0, r1, rpm, title_lines, ang=None):
     plt.rcParams.update({"font.size": BASE_FONT})
     plt.style.use("dark_background")
-    fig, axes = plt.subplots(5, 1, figsize=(13, 19), facecolor="#1e1e1e")
+    fig, axes = plt.subplots(7 if ang else 5, 1, figsize=(13, 27 if ang else 19), facecolor="#1e1e1e")
     for a in axes:
         a.set_facecolor("#1e1e1e")
     fig.suptitle(title_lines, fontsize=BASE_FONT, color="white")
@@ -227,6 +306,47 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
     ax.set_ylabel("offset (um)")
     ax.legend(loc="upper right", fontsize=8)
 
+    if ang:
+        # ---- angle vs radius ----
+        ax = axes[5]
+        ax.plot(radius_mm, ang["pulse_deg"], ".", color="#ffab40", markersize=3, label="per pulse")
+        ax.axhline(0.0, color="#888888", linewidth=0.8)
+        ax.plot(ang["rad_c"], ang["ang_c"], "D", color="white", markersize=8, markeredgecolor="black",
+                label="burst value" + (" (1/rev compensated)" if ang["compensated"] else " (plain mean)"), zorder=5)
+        for rx, ay in zip(ang["rad_c"], ang["ang_c"]):
+            ax.annotate(f"{ay:+.2f}\u00b0", (rx, ay), xytext=(0, 12), textcoords="offset points",
+                        ha="center", fontsize=14, fontweight="bold", color="white", zorder=6)
+        tr = ang["trend"]
+        if tr["coef"] is not None:
+            rl = np.array([min(radius_mm.min(), ang["r_null"]), max(radius_mm.max(), ang["r_null"])])
+            ax.plot(rl, np.polyval(tr["coef"], rl), "-", color="cyan", linewidth=1.5,
+                    label=f"trend: {tr['slope']:+.3f} deg/mm")
+            ax.plot([ang["r_null"]], [tr["value"]], "o", color="#69f0ae", markersize=11, markeredgecolor="black",
+                    zorder=7, label=f"at {ang['r_null']:.1f} mm: {tr['value']:+.2f}\u00b0"
+                                    + (f" \u00b1 {tr['se']:.2f}" if np.isfinite(tr["se"]) else ""))
+            ax.axvline(ang["r_null"], color="#69f0ae", linestyle=":", linewidth=1.0)
+        ax.invert_xaxis()
+        ax.set_title(f"Tracking angle from L/R timing, sin(angle) = lead x v / w, w = {ang['w_um']:.1f} um, "
+                     f"{rpm:.2f} RPM  (positive = R leads L)")
+        ax.set_xlabel("groove radius (mm)")
+        ax.set_ylabel("angle (deg)")
+        ax.legend(loc="best", fontsize=8)
+
+        # ---- eccentricity diagnostic ----
+        ax = axes[6]
+        colors_e = plt.cm.plasma(np.linspace(0.15, 0.9, max(len(ang["ecc"]), 1)))
+        for i, e in enumerate(ang["ecc"]):
+            if e is None:
+                continue
+            ax.plot(e["t"], e["resid_ms"], ".", color=colors_e[i], markersize=3)
+            ax.plot(e["t"], e["fit_ms"], "-", color="white", linewidth=1.0)
+            ax.annotate(f"burst {i + 1}: {e['ecc_um']:.0f} um", (e["t"].mean(), e["fit_ms"].max()),
+                        xytext=(0, 8), textcoords="offset points", ha="center", fontsize=9, color="white")
+        ax.set_title("Pulse arrival time minus straight line, with the once-per-revolution sinus "
+                     "(apparent eccentricity, includes any 1/rev speed variation)")
+        ax.set_xlabel("time (s)")
+        ax.set_ylabel("deviation (ms)")
+
     fig.tight_layout(rect=[0, 0, 1, 0.95])
     return fig
 
@@ -248,6 +368,18 @@ with st.sidebar:
     r_start = st.number_input("Radius at first pulse (mm)", value=DEF_RADIUS_START, step=0.1)
     r_end = st.number_input("Radius at last pulse (mm)", value=DEF_RADIUS_END, step=0.1)
     rpm = st.number_input("Turntable RPM", value=DEF_RPM, step=0.01, format="%.2f")
+
+    st.header("Angle from timing")
+    w_um = st.number_input("Contact width w (um)", value=DEF_CONTACT_UM, min_value=1.0, step=1.0,
+                           help="Effective width between the two contact points: sin(angle) = lead x v / w. "
+                                "Sets the scale of the angle; the timing itself does not depend on it.")
+    static_off = st.number_input("Static timing offset (us)", value=0.0, step=0.1, format="%.2f",
+                                 help="Fixed L/R delay of the chain, subtracted from the R-before-L lead.")
+    r_null = st.number_input("Radius of interest / expected null (mm)", value=DEF_R_NULL, step=0.1,
+                             help="The angle trend is evaluated at this radius (outer null 120.9 mm).")
+    comp_rev = st.checkbox("Compensate once-per-revolution variation (off-centre record)", value=True,
+                           help="Fits mean + a once-per-revolution sinus to each burst, so an uncentred record "
+                                "does not bias the burst value when a burst is not a whole number of turns.")
 
     with st.expander("Detection / DSP settings"):
         thr = st.slider("Peak threshold (fraction of max envelope)", 0.05, 0.9, DEF_PEAK_THRESHOLD_FRAC, 0.05)
@@ -279,9 +411,35 @@ if run:
                 st.error("Too few valid pulses after windowing.")
                 st.stop()
             peaks, dt_us = reject_outliers(peaks, dt_us, mad_mult)
-            bursts = split_into_bursts(peaks, dt_us, int(gap))
+            # a rejected pulse must not split a burst: the gap is at least 4 pulse spacings (matters at 33.33 rpm)
+            gap_eff = max(int(gap), int(4 * np.median(np.diff(peaks)))) if len(peaks) > 2 else int(gap)
+            bursts = split_into_bursts(peaks, dt_us, gap_eff)
             radius_mm, vel, offset_um = compute_track_offsets_um(peaks, dt_us, sr, r_start, r_end, rpm)
             trend = compute_burst_trend(bursts, radius_mm, offset_um, sr)
+
+            # ---- angle from L/R timing, per pulse and per burst ----
+            vel_p = groove_velocity_mps(radius_mm, rpm)
+            lead_us = -dt_us - static_off                       # R earlier than L = positive lead
+            pulse_deg = angle_from_lead(lead_us, vel_p, w_um)
+            ids = burst_ids(peaks, gap_eff)
+            f_rev = rpm / 60.0
+            rad_c, ang_c, ang_plain, rev_amp, ecc_list, burst_rows_ang = [], [], [], [], [], []
+            for b in range(ids.max() + 1 if len(ids) else 0):
+                mk = ids == b
+                if mk.sum() < 3:
+                    rad_c.append(np.nan); ang_c.append(np.nan); ang_plain.append(np.nan)
+                    rev_amp.append(np.nan); ecc_list.append(None)
+                    continue
+                t_b = peaks[mk] / sr
+                fit = rev_fit_mean(t_b, pulse_deg[mk], f_rev)
+                rad_c.append(float(np.mean(radius_mm[mk])))
+                ang_c.append(fit["comp"] if comp_rev else fit["plain"])
+                ang_plain.append(fit["plain"])
+                rev_amp.append(fit["amp"])
+                ecc_list.append(eccentricity_fit(t_b, f_rev, float(np.mean(radius_mm[mk]))))
+            atrend = angle_trend(rad_c, ang_c, r_null)
+            ang = dict(pulse_deg=pulse_deg, rad_c=np.array(rad_c), ang_c=np.array(ang_c), trend=atrend,
+                       r_null=r_null, w_um=w_um, compensated=comp_rev, ecc=ecc_list)
 
         # ---- Result page header ----
         st.divider()
@@ -299,6 +457,25 @@ if run:
         st.caption("R lags L (R arrives later)" if np.median(dt_us) > 0
                    else "R leads L (R arrives earlier)")
 
+        if gap_eff != int(gap):
+            st.caption(f"Burst gap raised from {int(gap)} to {gap_eff} samples (4 x the pulse spacing) "
+                       "so that a rejected pulse does not split a burst.")
+        if len(bursts) != 4:
+            st.warning(f"{len(bursts)} bursts found, 4 expected. Check the peak threshold and the burst gap.")
+
+        # ---- angle summary ----
+        a = st.columns(4)
+        tr = ang["trend"]
+        a[0].metric(f"Angle at {r_null:.1f} mm (trend)",
+                    f"{tr['value']:+.2f} deg" if np.isfinite(tr["value"]) else "n/a",
+                    f"\u00b1 {tr['se']:.2f}" if np.isfinite(tr["se"]) else None, delta_color="off")
+        a[1].metric("Angle trend", f"{tr['slope']:+.3f} deg/mm" if np.isfinite(tr["slope"]) else "n/a")
+        ecc_ok = [e["ecc_um"] for e in ecc_list if e is not None]
+        a[2].metric("Apparent eccentricity", f"{np.median(ecc_ok):.0f} um" if ecc_ok else "n/a")
+        a[3].metric("Contact width w", f"{w_um:.1f} um")
+        st.caption("Angle convention: positive = R leads L (R arrives earlier). The dt on this page is t_R - t_L, "
+                   "so a positive dt gives a negative angle. The angle scale follows the contact width w.")
+
         # ---- Burst table ----
         rows, idx = [], 0
         for i, (pk, dt) in enumerate(bursts, start=1):
@@ -314,6 +491,13 @@ if run:
                 "dt std (us)": round(float(np.std(dt)), 3),
                 "offset mean (um)": round(float(np.mean(seg_um)), 3),
                 "offset std (um)": round(float(np.std(seg_um)), 3),
+                **({"angle (deg)": round(float(ang["ang_c"][len(rows)]), 3),
+                    "angle plain mean (deg)": round(float(ang_plain[len(rows)]), 3),
+                    "1/rev amp (deg)": (round(float(rev_amp[len(rows)]), 3)
+                                        if np.isfinite(rev_amp[len(rows)]) else None),
+                    "ecc (um)": (round(float(ecc_list[len(rows)]["ecc_um"]), 0)
+                                 if ecc_list[len(rows)] is not None else None)}
+                   if len(rows) < len(ang["ang_c"]) else {}),
             })
         st.dataframe(rows, use_container_width=True, hide_index=True)
 
@@ -325,7 +509,7 @@ if run:
         title = (f"TOSH-9001R Pulse Zenith/HTA Timing Analysis  |  {SCRIPT_NAME}  {SCRIPT_REV}\n"
                  f"{description}\n{uploaded.name}")
         fig = make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
-                          int(half_win), int(up), r_start, r_end, rpm, title)
+                          int(half_win), int(up), r_start, r_end, rpm, title, ang)
         st.pyplot(fig)
 
         buf = io.BytesIO()
@@ -334,8 +518,9 @@ if run:
                            file_name=f"{Path(uploaded.name).stem}_zenith_hta_timing.png",
                            mime="image/png")
 
-        csv = "pulse_sample,radius_mm,dt_us,offset_um\n" + "\n".join(
-            f"{p},{r:.4f},{d:.4f},{o:.4f}" for p, r, d, o in zip(peaks, radius_mm, dt_us, offset_um))
+        csv = "pulse_sample,radius_mm,dt_us,offset_um,angle_deg\n" + "\n".join(
+            f"{p},{r:.4f},{d:.4f},{o:.4f},{g:.4f}"
+            for p, r, d, o, g in zip(peaks, radius_mm, dt_us, offset_um, pulse_deg))
         st.download_button("Download per-pulse data (CSV)", csv, file_name="pulse_offsets.csv",
                            mime="text/csv")
 
