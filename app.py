@@ -7,7 +7,7 @@ rejection, burst splitting, along-groove offset (um) vs radius, burst trend fits
 
 Note: this is a zenith/HTA test, not an azimuth test.
 
-REV4: time axes reversed (0 s right), radius axes low to high (125 mm right); timing sign changed to R-L positive = R leads (was t_R - t_L); parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
+REV4: bursts assigned before outlier rejection; time axes reversed (0 s right), radius axes low to high (125 mm right); timing sign changed to R-L positive = R leads (was t_R - t_L); parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
 angle trend across the bursts and its value at the expected null radius, and an optional compensation of the
 once-per-revolution variation caused by an off-centre record (mean + 1/rev sinusoid fitted per burst).
 """
@@ -120,9 +120,10 @@ def groove_velocity_mps(radius_mm, rpm):
     return radius_mm / 1000.0 * (rpm / 60.0 * 2 * np.pi)
 
 
-def compute_track_offsets_um(peaks, dt_us, sr, r0, r1, rpm):
+def compute_track_offsets_um(peaks, dt_us, sr, r0, r1, rpm, t_span=None):
     t = peaks / sr
-    radius_mm = radius_at_time(t, t[0], t[-1], r0, r1)
+    t0, t1 = t_span if t_span is not None else (t[0], t[-1])
+    radius_mm = radius_at_time(t, t0, t1, r0, r1)
     vel = groove_velocity_mps(radius_mm, rpm)
     offset_um = vel * dt_us * 1e-6 * 1e6
     return radius_mm, vel, offset_um
@@ -352,6 +353,42 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
     return fig
 
 
+ECC_GUIDE = """
+**What the dots are**
+- The pulses should arrive at perfectly even intervals, 20 ms apart at 45 rpm.
+- Each dot is one pulse's arrival time minus where it would be on an ideal evenly spaced line.
+  The vertical axis is that deviation in milliseconds.
+- The white sinus is a once-per-revolution curve fitted through the dots.
+- Each coloured group is one burst (four groups, with the gaps between bursts not plotted).
+  At 45 rpm a 5 s burst holds 3.75 turns, so each group shows about four waves.
+
+**Why it is a sinus**
+- If the record's centre hole is not exactly on the spindle, the groove swings toward and away from the
+  stylus once per turn.
+- The groove then moves slightly faster, then slower, under the stylus. The pulses arrive a little early,
+  then a little late, and the pattern repeats every revolution.
+- The height of the wave is the amplitude.
+
+**What um means**
+- It is the *apparent eccentricity*: how far the record centre is displaced from the spindle centre,
+  in micrometres.
+- It follows from the wave amplitude: eccentricity = amplitude x 2 pi x revolutions per second x radius.
+  The same amplitude gives a larger um at a larger radius, because the radius is part of the formula.
+- Real records are typically a few hundred um off-centre.
+
+**How to use it**
+- The same um in all four bursts, with clean sinus waves: a real off-centre record, and the compensation
+  works as intended.
+- A flat line near 0 um: a well-centred record.
+- Bursts that disagree, or a ragged curve: something else adds to the timing, such as speed instability.
+- The plot cannot separate an off-centre record from a turntable that speeds up and slows down once per
+  revolution, so the um value is an upper limit for the record alone.
+
+The matching wobble in the angle is the "1/rev amp" column in the burst table. At 400 um it is roughly
++/-0.2 deg, which is why the plain average over a burst is already close.
+"""
+
+
 # ----------------------------------------------------------------
 # UI
 # ----------------------------------------------------------------
@@ -411,18 +448,26 @@ if run:
             if len(peaks) < 3:
                 st.error("Too few valid pulses after windowing.")
                 st.stop()
-            peaks, dt_us = reject_outliers(peaks, dt_us, mad_mult)
-            # a rejected pulse must not split a burst: the gap is at least 4 pulse spacings (matters at 33.33 rpm)
-            gap_eff = max(int(gap), int(4 * np.median(np.diff(peaks)))) if len(peaks) > 2 else int(gap)
-            bursts = split_into_bursts(peaks, dt_us, gap_eff)
-            radius_mm, vel, offset_um = compute_track_offsets_um(peaks, dt_us, sr, r_start, r_end, rpm)
+            # Bursts are assigned BEFORE the outlier rejection, so that rejected pulses cannot split a burst.
+            # The gap is at least 4 pulse spacings (matters at 33.33 rpm).
+            peaks_all = peaks
+            gap_eff = max(int(gap), int(4 * np.median(np.diff(peaks_all))))
+            bid_all = burst_ids(peaks_all, gap_eff)
+            peaks, dt_us = reject_outliers(peaks_all, dt_us, mad_mult)
+            keep = np.isin(peaks_all, peaks)
+            n_rejected = int(len(peaks_all) - len(peaks))
+            _, bid = np.unique(bid_all[keep], return_inverse=True)
+            bursts = [(peaks[bid == b], dt_us[bid == b]) for b in range(bid.max() + 1)]
+            # radius runs from the first to the last detected pulse (not the first/last kept one)
+            radius_mm, vel, offset_um = compute_track_offsets_um(
+                peaks, dt_us, sr, r_start, r_end, rpm, t_span=(peaks_all[0] / sr, peaks_all[-1] / sr))
             trend = compute_burst_trend(bursts, radius_mm, offset_um, sr)
 
             # ---- angle from L/R timing, per pulse and per burst ----
             vel_p = groove_velocity_mps(radius_mm, rpm)
             lead_us = dt_us - static_off                        # R-L timing, positive = R leads
             pulse_deg = angle_from_lead(lead_us, vel_p, w_um)
-            ids = burst_ids(peaks, gap_eff)
+            ids = bid
             f_rev = rpm / 60.0
             rad_c, ang_c, ang_plain, rev_amp, ecc_list, burst_rows_ang = [], [], [], [], [], []
             for b in range(ids.max() + 1 if len(ids) else 0):
@@ -461,6 +506,8 @@ if run:
         if gap_eff != int(gap):
             st.caption(f"Burst gap raised from {int(gap)} to {gap_eff} samples (4 x the pulse spacing) "
                        "so that a rejected pulse does not split a burst.")
+        st.caption(f"{n_rejected} of {len(peaks_all)} pulses rejected as outliers "
+                   f"(MAD multiplier {mad_mult:g}).")
         if len(bursts) != 4:
             st.warning(f"{len(bursts)} bursts found, 4 expected. Check the peak threshold and the burst gap.")
 
@@ -513,6 +560,9 @@ if run:
         fig = make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
                           int(half_win), int(up), r_start, r_end, rpm, title, ang)
         st.pyplot(fig)
+
+        with st.expander("Guide: the eccentricity plot (bottom panel)", expanded=False):
+            st.markdown(ECC_GUIDE)
 
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
