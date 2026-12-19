@@ -7,7 +7,7 @@ rejection, burst splitting, along-groove offset (um) vs radius, burst trend fits
 
 Note: this is a zenith/HTA test, not an azimuth test.
 
-REV4: parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
+REV4: time axes reversed (0 s right), radius axes low to high (125 mm right); timing sign changed to R-L positive = R leads (was t_R - t_L); parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
 angle trend across the bursts and its value at the expected null radius, and an optional compensation of the
 once-per-revolution variation caused by an off-centre record (mean + 1/rev sinusoid fitted per burst).
 """
@@ -90,7 +90,7 @@ def measure_offsets(L, R, peaks, sr, half_win, up):
         upR = resample(segR, len(segR) * up)
         iL = peak_index(np.abs(upL))
         iR = peak_index(np.abs(upR))
-        dt_list.append((iR - iL) / up / sr * 1e6)
+        dt_list.append((iL - iR) / up / sr * 1e6)   # R minus L timing: positive = R earlier (R leads)
         valid.append(p)
     return np.array(valid), np.array(dt_list)
 
@@ -227,6 +227,7 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
     ax.plot(t[::step], L[::step], color="#00e5ff", linewidth=0.4, label="L")
     ax.plot(t[::step], R[::step], color="#ff5252", linewidth=0.4, label="R", alpha=0.7)
     ax.plot(peaks / sr, np.zeros_like(peaks), "|", color="yellow", markersize=8, label="detected pulses")
+    ax.invert_xaxis()
     ax.set_title("Full waveform overview")
     ax.set_xlabel("time (s)")
     ax.set_ylabel("amplitude")
@@ -244,7 +245,7 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
     ax.axvline(tt[iL], color="#00e5ff", linestyle="--", linewidth=0.8)
     ax.axvline(tt[iR], color="#ff5252", linestyle="--", linewidth=0.8)
     ax.set_title(f"Example single pulse, upsampled {up}x  "
-                 f"(this pulse: dt = {(iR - iL) / up / sr * 1e6:+.3f} us)")
+                 f"(this pulse: R-L timing = {(iL - iR) / up / sr * 1e6:+.3f} us)")
     ax.set_xlabel("time relative to window center (us)")
     ax.set_ylabel("amplitude")
     ax.set_xlim(-PLOT_HALF_WINDOW_US, PLOT_HALF_WINDOW_US)
@@ -269,9 +270,10 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
         tl = np.array([trend["t_mean"].min(), trend["t_mean"].max()])
         ax.plot(tl, np.polyval(trend["dt_fit"], tl), "-", color="cyan", linewidth=1.5,
                 label=f"trend: {trend['dt_fit'][0]:+.3f} us/s")
+    ax.invert_xaxis()
     ax.set_title("Per-pulse L/R timing offset across the recording")
     ax.set_xlabel("time (s)")
-    ax.set_ylabel("dt = t_R - t_L (us)")
+    ax.set_ylabel("R-L timing (us), + = R leads")
     ax.legend(loc="upper right", fontsize=7, ncol=2)
 
     ax = axes[3]
@@ -279,7 +281,7 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
     ax.axvline(np.median(dt_us), color="yellow", linestyle="--", linewidth=1.2,
                label=f"median = {np.median(dt_us):+.3f} us")
     ax.set_title("Distribution of per-pulse timing offsets")
-    ax.set_xlabel("dt = t_R - t_L (us)")
+    ax.set_xlabel("R-L timing (us), + = R leads")
     ax.set_ylabel("count")
     leg = ax.legend(loc="upper right", fontsize=20)
     for tx in leg.get_texts():
@@ -299,7 +301,6 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
         rl = np.array([trend["radius_mean"].min(), trend["radius_mean"].max()])
         ax.plot(rl, np.polyval(trend["offset_fit"], rl), "-", color="cyan", linewidth=1.5,
                 label=f"trend: {trend['offset_fit'][0]:+.4f} um/mm")
-    ax.invert_xaxis()
     ax.set_title(f"Along-groove L/R contact-point offset vs. groove radius "
                  f"({r0:.1f}-{r1:.1f} mm, {rpm:.2f} RPM)")
     ax.set_xlabel("groove radius (mm)")
@@ -325,7 +326,6 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
                     zorder=7, label=f"at {ang['r_null']:.1f} mm: {tr['value']:+.2f}\u00b0"
                                     + (f" \u00b1 {tr['se']:.2f}" if np.isfinite(tr["se"]) else ""))
             ax.axvline(ang["r_null"], color="#69f0ae", linestyle=":", linewidth=1.0)
-        ax.invert_xaxis()
         ax.set_title(f"Tracking angle from L/R timing, sin(angle) = lead x v / w, w = {ang['w_um']:.1f} um, "
                      f"{rpm:.2f} RPM  (positive = R leads L)")
         ax.set_xlabel("groove radius (mm)")
@@ -342,6 +342,7 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
             ax.plot(e["t"], e["fit_ms"], "-", color="white", linewidth=1.0)
             ax.annotate(f"burst {i + 1}: {e['ecc_um']:.0f} um", (e["t"].mean(), e["fit_ms"].max()),
                         xytext=(0, 8), textcoords="offset points", ha="center", fontsize=9, color="white")
+        ax.invert_xaxis()
         ax.set_title("Pulse arrival time minus straight line, with the once-per-revolution sinus "
                      "(apparent eccentricity, includes any 1/rev speed variation)")
         ax.set_xlabel("time (s)")
@@ -419,7 +420,7 @@ if run:
 
             # ---- angle from L/R timing, per pulse and per burst ----
             vel_p = groove_velocity_mps(radius_mm, rpm)
-            lead_us = -dt_us - static_off                       # R earlier than L = positive lead
+            lead_us = dt_us - static_off                        # R-L timing, positive = R leads
             pulse_deg = angle_from_lead(lead_us, vel_p, w_um)
             ids = burst_ids(peaks, gap_eff)
             f_rev = rpm / 60.0
@@ -451,11 +452,11 @@ if run:
         m = st.columns(5)
         m[0].metric("Sample rate", f"{sr} Hz")
         m[1].metric("Pulses analyzed", f"{len(dt_us)}")
-        m[2].metric("Median dt (R-L)", f"{np.median(dt_us):+.3f} us")
+        m[2].metric("Median R-L timing", f"{np.median(dt_us):+.3f} us")
         m[3].metric("Median offset", f"{np.median(offset_um):+.3f} um")
         m[4].metric("Std dev dt", f"{np.std(dt_us):.3f} us")
-        st.caption("R lags L (R arrives later)" if np.median(dt_us) > 0
-                   else "R leads L (R arrives earlier)")
+        st.caption("R leads L (R arrives earlier)" if np.median(dt_us) > 0
+                   else "R lags L (R arrives later)")
 
         if gap_eff != int(gap):
             st.caption(f"Burst gap raised from {int(gap)} to {gap_eff} samples (4 x the pulse spacing) "
@@ -473,8 +474,9 @@ if run:
         ecc_ok = [e["ecc_um"] for e in ecc_list if e is not None]
         a[2].metric("Apparent eccentricity", f"{np.median(ecc_ok):.0f} um" if ecc_ok else "n/a")
         a[3].metric("Contact width w", f"{w_um:.1f} um")
-        st.caption("Angle convention: positive = R leads L (R arrives earlier). The dt on this page is t_R - t_L, "
-                   "so a positive dt gives a negative angle. The angle scale follows the contact width w.")
+        st.caption("Angle convention: positive = R leads L (R arrives earlier). Timing is R minus L as in the "
+                   "other apps (positive = R leads), so positive timing gives positive angle. "
+                   "The angle scale follows the contact width w.")
 
         # ---- Burst table ----
         rows, idx = [], 0
