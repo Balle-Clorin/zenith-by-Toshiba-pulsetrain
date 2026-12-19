@@ -43,7 +43,8 @@ DEF_RADIUS_START = 125.0
 DEF_RADIUS_END = 119.5
 DEF_RPM = 45.0
 DEF_CONTACT_UM = 20.0      # effective contact width w (um): sin(angle) = lead * v / w
-DEF_ANGLE_CORR = 5.6       # corrective angle offset (deg) added to the measured angle
+DEF_ANGLE_CORR = 5.6       # corrective angle offset (deg) at the reference speed, added to the measured angle
+REF_RPM = 100.0 / 3.0      # speed at which DEF_ANGLE_CORR applies (33.33 rpm)
 DEF_R_NULL = 120.9         # expected outer null radius (mm)
 DEF_DESCRIPTION = "JVC QL-Y5F SHURE V15-IV SASB VTA NO SHIM PH-8, TOSH-9001R pulse zenith/HTA test"
 
@@ -414,9 +415,16 @@ with st.sidebar:
                                 "Sets the scale of the angle; the timing itself does not depend on it.")
     static_off = st.number_input("Static timing offset (us)", value=0.0, step=0.1, format="%.2f",
                                  help="Fixed L/R delay of the chain, subtracted from the R-before-L lead.")
-    angle_corr = st.number_input("Angle correction (deg)", value=DEF_ANGLE_CORR, step=0.1, format="%.2f",
-                                 help="Constant corrective offset ADDED to the measured angle (the fixed L/R "
-                                      "error of the chain/record). Default +5.6 deg for this record.")
+    corr_ref = st.number_input("Angle correction at 33.33 rpm (deg)", value=DEF_ANGLE_CORR, step=0.1, format="%.2f",
+                               help="Constant corrective offset ADDED to the measured angle, as measured at "
+                                    "33.33 rpm. Default +5.6 deg for this record.")
+    corr_scale = st.checkbox("Scale the correction with RPM (fixed L/R time delay)", value=True,
+                             help="A fixed time delay gives an angle proportional to groove speed: "
+                                  "sin(correction) scales with RPM / 33.33. Untick if the correction is a real "
+                                  "angle that does not depend on speed.")
+    angle_corr = (float(np.degrees(np.arcsin(min(1.0, np.sin(np.radians(corr_ref)) * rpm / REF_RPM))))
+                  if corr_scale else corr_ref)
+    st.caption(f"Correction used at {rpm:.2f} rpm: **{angle_corr:+.2f} deg**")
     r_null = st.number_input("Radius of interest / expected null (mm)", value=DEF_R_NULL, step=0.1,
                              help="The angle trend is evaluated at this radius (outer null 120.9 mm).")
     comp_rev = st.checkbox("Compensate once-per-revolution variation (off-centre record)", value=True,
