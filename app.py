@@ -7,7 +7,7 @@ rejection, burst splitting, along-groove offset (um) vs radius, burst trend fits
 
 Note: this is a zenith/HTA test, not an azimuth test.
 
-REV4: bursts assigned before outlier rejection; time axes reversed (0 s right), radius axes low to high (125 mm right); timing sign changed to R-L positive = R leads (was t_R - t_L); parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
+REV4: angle correction (default +5.6 deg); bursts assigned before outlier rejection; time axes reversed (0 s right), radius axes low to high (125 mm right); timing sign changed to R-L positive = R leads (was t_R - t_L); parabolic peak refinement (no grid quantisation); tracking angle from the L/R timing, sin(angle) = lead * v / w (lead = R earlier than L, positive = R leads),
 angle trend across the bursts and its value at the expected null radius, and an optional compensation of the
 once-per-revolution variation caused by an off-centre record (mean + 1/rev sinusoid fitted per burst).
 """
@@ -43,6 +43,7 @@ DEF_RADIUS_START = 125.0
 DEF_RADIUS_END = 119.5
 DEF_RPM = 45.0
 DEF_CONTACT_UM = 20.0      # effective contact width w (um): sin(angle) = lead * v / w
+DEF_ANGLE_CORR = 5.6       # corrective angle offset (deg) added to the measured angle
 DEF_R_NULL = 120.9         # expected outer null radius (mm)
 DEF_DESCRIPTION = "JVC QL-Y5F SHURE V15-IV SASB VTA NO SHIM PH-8, TOSH-9001R pulse zenith/HTA test"
 
@@ -328,7 +329,7 @@ def make_figure(L, R, sr, peaks, dt_us, bursts, radius_mm, offset_um, trend,
                                     + (f" \u00b1 {tr['se']:.2f}" if np.isfinite(tr["se"]) else ""))
             ax.axvline(ang["r_null"], color="#69f0ae", linestyle=":", linewidth=1.0)
         ax.set_title(f"Tracking angle from L/R timing, sin(angle) = lead x v / w, w = {ang['w_um']:.1f} um, "
-                     f"{rpm:.2f} RPM  (positive = R leads L)")
+                     f"{rpm:.2f} RPM, correction {ang['corr']:+.2f} deg  (positive = R leads L)")
         ax.set_xlabel("groove radius (mm)")
         ax.set_ylabel("angle (deg)")
         ax.legend(loc="best", fontsize=8)
@@ -413,6 +414,9 @@ with st.sidebar:
                                 "Sets the scale of the angle; the timing itself does not depend on it.")
     static_off = st.number_input("Static timing offset (us)", value=0.0, step=0.1, format="%.2f",
                                  help="Fixed L/R delay of the chain, subtracted from the R-before-L lead.")
+    angle_corr = st.number_input("Angle correction (deg)", value=DEF_ANGLE_CORR, step=0.1, format="%.2f",
+                                 help="Constant corrective offset ADDED to the measured angle (the fixed L/R "
+                                      "error of the chain/record). Default +5.6 deg for this record.")
     r_null = st.number_input("Radius of interest / expected null (mm)", value=DEF_R_NULL, step=0.1,
                              help="The angle trend is evaluated at this radius (outer null 120.9 mm).")
     comp_rev = st.checkbox("Compensate once-per-revolution variation (off-centre record)", value=True,
@@ -466,7 +470,7 @@ if run:
             # ---- angle from L/R timing, per pulse and per burst ----
             vel_p = groove_velocity_mps(radius_mm, rpm)
             lead_us = dt_us - static_off                        # R-L timing, positive = R leads
-            pulse_deg = angle_from_lead(lead_us, vel_p, w_um)
+            pulse_deg = angle_from_lead(lead_us, vel_p, w_um) + angle_corr   # + constant corrective offset
             ids = bid
             f_rev = rpm / 60.0
             rad_c, ang_c, ang_plain, rev_amp, ecc_list, burst_rows_ang = [], [], [], [], [], []
@@ -485,7 +489,7 @@ if run:
                 ecc_list.append(eccentricity_fit(t_b, f_rev, float(np.mean(radius_mm[mk]))))
             atrend = angle_trend(rad_c, ang_c, r_null)
             ang = dict(pulse_deg=pulse_deg, rad_c=np.array(rad_c), ang_c=np.array(ang_c), trend=atrend,
-                       r_null=r_null, w_um=w_um, compensated=comp_rev, ecc=ecc_list)
+                       r_null=r_null, w_um=w_um, compensated=comp_rev, ecc=ecc_list, corr=angle_corr)
 
         # ---- Result page header ----
         st.divider()
@@ -523,6 +527,7 @@ if run:
         a[3].metric("Contact width w", f"{w_um:.1f} um")
         st.caption("Angle convention: positive = R leads L (R arrives earlier). Timing is R minus L as in the "
                    "other apps (positive = R leads), so positive timing gives positive angle. "
+                   f"A constant correction of {angle_corr:+.2f} deg is added to the angle. "
                    "The angle scale follows the contact width w.")
 
         # ---- Burst table ----
